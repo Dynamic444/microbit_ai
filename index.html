@@ -15,6 +15,7 @@ h1{font-size:1.8rem;margin:.2rem 0 1.2rem}
 select,input,button{font:inherit;padding:.65rem 1rem;border-radius:.6rem;border:0;margin:0 .2rem .7rem}
 select,input{width:100%;box-sizing:border-box;background:var(--card);color:var(--ink)}
 button{background:var(--btn);color:#14213d;font-weight:600;cursor:pointer}
+button:disabled{opacity:.4;cursor:default}
 :focus-visible{outline:3px solid var(--ink)}
 #log p{background:var(--card);padding:.7rem 1rem;border-radius:.7rem;text-align:start}
 </style>
@@ -23,7 +24,10 @@ button{background:var(--btn);color:#14213d;font-weight:600;cursor:pointer}
 <h1 data-t="0"></h1>
 <div id="screen" aria-hidden="true"></div>
 <select id="lang" aria-label="Language"></select>
+<select id="voice" aria-label="Voice"></select>
 <input id="key" type="password" data-p="1" autocomplete="off">
+<button id="copy"></button>
+<button id="save" disabled></button>
 <button id="connect" data-t="2"></button>
 <button id="stop" data-t="3"></button>
 <p id="status" role="status"></p>
@@ -47,7 +51,7 @@ const langName = () => new Intl.DisplayNames(["en"], { type: "language" }).of(la
 const $ = id => document.getElementById(id);
 const MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"];
 const history = [], blocked = {};
-let lastText = "", lastAudio = null, writer, busy = false, stopped = false, waiting = null;
+let program = "", worker = null, killTimer, show = "", original = null, lastText = "", lastAudio = null, writer, busy = false, stopped = false, waiting = null;
 
 const status = t => $("status").textContent = t;
 const send = c => writer && writer.write(new TextEncoder().encode(c + "\n")).catch(() => {});
@@ -57,7 +61,7 @@ function add(who, text) {
   p.dir = "auto";
   $("log").prepend(p);
 }
-function idle() { busy = false; send("I"); status(tr(4)); }
+function idle() { busy = false; send("I"); if (program) runProgram(program); else if (show) send(show); status(tr(4)); }
 function fail(msg) { busy = false; send("E"); status(msg); }
 
 $("connect").onclick = async () => {
@@ -87,11 +91,12 @@ $("connect").onclick = async () => {
         } else {                           // пришла строка-команда
           const m = line.trim().match(/W (\d+) (\d+)$/);
           if (m) {
+            stopProgram();
             if (+m[1] === 0) fail(tr(10));
             else { audio = new Uint8Array(+m[1]); got = 0; rate = +m[2]; status(tr(5)); }
           } else if (line.trim().endsWith("R")) {
             if (!busy && lastText) { busy = true; stopped = false; say(lastText); }
-          } else if (line.trim() === "B") { stopped = true; speechSynthesis.cancel(); }
+          } else if (line.trim() === "B") { stopProgram(); stopped = true; speechSynthesis.cancel(); }
           else if (waiting && line.trim().endsWith(waiting.token)) waiting.done(true);
           line = "";
         }
@@ -139,7 +144,7 @@ async function ask(samples, rate) {
         signal: AbortSignal.timeout(20000),
         headers: { "Content-Type": "application/json", "x-goog-api-key": key },
         body: JSON.stringify({
-          systemInstruction: { parts: [{ text: `You are a friendly robot inside a micro:bit. You receive a recorded question. Return JSON {"heard": what you heard, "answer": your reply}. Reply in ${langName()}, simply, at most two short sentences, no markup.` }] },
+          systemInstruction: { parts: [{ text: `You are a friendly robot inside a micro:bit. You receive a recorded question. Return JSON {"heard": what you heard, "answer": your reply, "show": what to display on the 5x5 LED screen if the user asked to show or draw something, else ""}. For "show" use exactly "heart", "sand", "rain", "stars", or for any other still picture 25 digits 0-9 (LED brightness, row by row). If the user asks for something that moves or follows steps (animation, countdown, dice, pattern), also return "code": the body of an async JavaScript function that may use only await show("25 digits") and await sleep(ms), otherwise "". Reply in ${langName()}, simply, one short sentence of up to ten words unless asked for more, no markup, numbers written as words.` }] },
           contents: [...history, { role: "user", parts: [sound] }],
           generationConfig: { responseMimeType: "application/json" }
         })
@@ -150,7 +155,9 @@ async function ask(samples, rate) {
       }
       if (!r.ok) throw new Error(data.error?.message || r.status);
       const raw = (data.candidates?.[0]?.content?.parts || []).filter(p => !p.thought).map(p => p.text || "").join("");
-      const { heard, answer } = JSON.parse(raw);
+      const { heard, answer, show: wish = "", code = "" } = JSON.parse(raw);
+      program = typeof code === "string" ? code : "";
+      show = { heart: "h", sand: "s", rain: "r", stars: "z" }[wish] || (/^\d{25}$/.test(wish) ? "G" + wish : "");
       if (!answer) throw new Error("empty answer");
       add(tr(15), heard || "…");
       history.push({ role: "user", parts: [{ text: heard || "?" }] }, { role: "model", parts: [{ text: answer }] });
@@ -161,14 +168,16 @@ async function ask(samples, rate) {
   fail(tr(14) + ": " + problem);
 }
 
-const RATE = 8000, BLOCK = 48000;
+const RATE = 16000, BLOCK = 80000;
 
 // Голос создаётся прямо на компьютере (Piper): без ключа и без квоты
 let piper = null;
 
 async function piperVoice(text) {
+  // Украинский голос Piper читает буквы, а библиотека подаёт ему звуки: запускаем его сами
+  if (isUkrainian(text)) return ukrainianVoice(text);
   piper ||= await import("https://cdn.jsdelivr.net/npm/@diffusionstudio/vits-web@1.0.3/+esm");
-  const list = (await piper.voices()).filter(v => v.key.startsWith(lang + "_"));
+  const list = (await piper.voices()).filter(v => v.key.startsWith((isUkrainian(text) ? "uk" : lang) + "_"));
   const voice = list.find(v => v.key.endsWith("-medium")) || list[0];
   if (!voice) throw new Error("no voice: " + lang);
   let shown = -1;
@@ -186,7 +195,8 @@ async function piperVoice(text) {
 
 // Сначала голос самой нейросети; кончилась квота или ошибка — тогда Piper
 async function synthesize(text) {
-  for (const model of ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"]) {
+  const mode = $("voice").value;
+  for (const model of mode === "piper" ? [] : ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"]) {
     if ((blocked[model] || 0) > Date.now()) continue;
     try {
       const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
@@ -213,11 +223,78 @@ async function synthesize(text) {
       return toBoard(bytes, rate);
     } catch (e) { console.warn(model, e.message); }
   }
+  if (mode === "gemini") throw new Error("Gemini TTS");
   return piperVoice(text);
 }
 
-// 16 бит -> 8 бит, частота платы 8000 Гц, погромче
+const ORT = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.18.0/dist/";
+const UK_MODEL = "https://huggingface.co/rhasspy/piper-voices/resolve/main/uk/uk_UA/ukrainian_tts/medium/uk_UA-ukrainian_tts-medium.onnx";
+let ukReady = null;
+
+// Скачивает файл, показывает проценты и запоминает его в браузере
+async function download(url) {
+  let cache = null;
+  try { cache = await caches.open("voices"); const hit = await cache.match(url); if (hit) return hit.arrayBuffer(); } catch {}
+  const r = await fetch(url);
+  if (!r.ok) throw new Error("download " + r.status);
+  const total = +r.headers.get("Content-Length"), reader = r.body.getReader(), parts = [];
+  let got = 0, shown = -1;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    parts.push(value); got += value.length;
+    const pct = total ? Math.round(got * 100 / total) : 0;
+    if (total > 1e6 && pct !== shown) { shown = pct; status("⬇ " + pct + "%"); send("D" + pct); }
+  }
+  const data = await new Blob(parts).arrayBuffer();
+  try { await cache.put(url, new Response(data)); } catch {}
+  return data;
+}
+
+async function loadUkrainian() {
+  if (!window.ort) await new Promise((ok, no) => {
+    const s = document.createElement("script");
+    s.src = ORT + "ort.min.js"; s.onload = ok; s.onerror = () => no(new Error("onnxruntime"));
+    document.head.append(s);
+  });
+  ort.env.wasm.wasmPaths = ORT;
+  ort.env.wasm.numThreads = 1;
+  const config = JSON.parse(new TextDecoder().decode(await download(UK_MODEL + ".json")));
+  const session = await ort.InferenceSession.create(await download(UK_MODEL));
+  return { config, session };
+}
+
+async function ukrainianVoice(text) {
+  ukReady ||= loadUkrainian().catch(e => { ukReady = null; throw e; });
+  const { config, session } = await ukReady;
+  send("V");
+  const map = config.phoneme_id_map, ids = [...map["^"], ...map["_"]];
+  for (const letter of text.toLowerCase().replace(/[’ʼ]/g, "'").replace(/[—–]/g, "-")) {
+    const parts = [...letter.normalize("NFD")];
+    for (const c of parts.every(p => map[p]) ? parts : [letter]) if (map[c]) ids.push(...map[c], ...map["_"]);
+  }
+  ids.push(...map["$"]);
+  const int64 = a => new ort.Tensor("int64", BigInt64Array.from(a, x => BigInt(x)), [a.length]);
+  const { noise_scale, length_scale, noise_w } = config.inference;
+  const out = await session.run({
+    input: new ort.Tensor("int64", BigInt64Array.from(ids, x => BigInt(x)), [1, ids.length]),
+    input_lengths: int64([ids.length]),
+    scales: new ort.Tensor("float32", Float32Array.of(noise_scale, length_scale, noise_w), [3]),
+    sid: int64([config.speaker_id_map?.tetiana ?? 0])
+  });
+  const audio = Object.values(out)[0].data;
+  const pcm = Int16Array.from(audio, x => Math.max(-1, Math.min(1, x)) * 32767);
+  return toBoard(new Uint8Array(pcm.buffer), config.audio.sample_rate);
+}
+
+const isUkrainian = text => lang === "uk" || /[іїєґ]/i.test(text);
+const ukVoice = () => speechSynthesis.getVoices().find(v => v.lang.toLowerCase().startsWith("uk"));
+speechSynthesis.getVoices();                     // браузер загружает список голосов заранее
+
+// 16 бит -> 8 бит, частота платы 16000 Гц, погромче
 function toBoard(bytes, rate) {
+  original = { bytes: bytes.slice(), rate };   // для кнопки скачивания
+  $("save").disabled = false;
   const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
   const s = new Int16Array(bytes.length >> 1).map((_, i) => v.getInt16(i * 2, true));
   const step = rate / RATE;
@@ -225,9 +302,10 @@ function toBoard(bytes, rate) {
     const part = s.subarray(Math.floor(i * step), Math.floor((i + 1) * step));
     return part.reduce((a, x) => a + x, 0) / part.length;
   });
-  const peak = low.reduce((a, x) => Math.max(a, Math.abs(x)), 1);
-  // тихие звуки усиливаем сильнее громких, чтобы речь было лучше слышно
-  return Uint8Array.from(low, x => 128 + Math.round(Math.tanh(4 * x / peak) * 127));
+  // чуть подчёркиваем согласные и лишь слегка усиливаем: сильное усиление искажает речь
+  const clear = low.map((x, i) => x - 0.4 * (low[i - 1] || 0));
+  const peak = clear.reduce((a, x) => Math.max(a, Math.abs(x)), 1);
+  return Uint8Array.from(clear, x => 128 + Math.round(Math.tanh(1.5 * x / peak) / Math.tanh(1.5) * 127));
 }
 
 // Длинный ответ режем там, где тише всего (в паузе)
@@ -262,6 +340,7 @@ function computerVoice(text, reason) {
   if (stopped) return idle();
   const u = new SpeechSynthesisUtterance(text);
   u.lang = lang;
+  if (isUkrainian(text) && ukVoice()) { u.voice = ukVoice(); u.lang = u.voice.lang; }
   const finish = () => { idle(); status("🔈 💻 (" + reason.slice(0, 80) + ")"); };
   u.onend = u.onerror = finish;
   status(tr(9) + " 💻");
@@ -270,8 +349,9 @@ function computerVoice(text, reason) {
 }
 
 async function say(text) {
-  if (text !== lastText) { lastText = text; lastAudio = null; }
+  if (text !== lastText) { lastText = text; lastAudio = null; original = null; $("save").disabled = true; }
   add(tr(16), text);
+  if ($("voice").value === "pc") { lastText = text; return computerVoice(text, "PC"); }
   try {
     status(tr(7));
     const audio = text === lastText && lastAudio ? lastAudio : await synthesize(text);
@@ -296,7 +376,48 @@ async function say(text) {
     computerVoice(text, e.message);                 // запасной голос без квоты
   }
 }
-$("stop").onclick = () => { stopped = true; speechSynthesis.cancel(); };
+$("stop").onclick = () => { stopProgram(); stopped = true; speechSynthesis.cancel(); };
+
+const COPY = { en: "Copy API key|Copied ✓", ru: "Скопировать API ключ|Скопировано ✓", uk: "Скопіювати API ключ|Скопійовано ✓",
+  es: "Copiar clave API|Copiado ✓", de: "API-Schlüssel kopieren|Kopiert ✓", fr: "Copier la clé API|Copié ✓",
+  pl: "Kopiuj klucz API|Skopiowano ✓", zh: "复制 API 密钥|已复制 ✓" };
+const copyText = i => (COPY[lang] || COPY.en).split("|")[i];
+const SAVE = { en: "Download answer", ru: "Скачать ответ", uk: "Завантажити відповідь", es: "Descargar respuesta",
+  de: "Antwort herunterladen", fr: "Télécharger la réponse", pl: "Pobierz odpowiedź", zh: "下载回答" };
+
+// Сохраняет последний ответ в WAV в исходном качестве (до обработки для платы)
+$("save").onclick = () => {
+  if (!original) return;
+  const { bytes, rate } = original, v = new DataView(new ArrayBuffer(44));
+  const text = (at, s) => [...s].forEach((c, i) => v.setUint8(at + i, c.charCodeAt(0)));
+  text(0, "RIFF"); v.setUint32(4, 36 + bytes.length, true); text(8, "WAVEfmt ");
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  text(36, "data"); v.setUint32(40, bytes.length, true);
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([v.buffer, bytes], { type: "audio/wav" }));
+  a.download = "microbit-answer.wav";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+};
+
+const VOICES = { en: "Voice: automatic|Gemini AI voice|Piper voice|Computer voice", ru: "Голос: автоматически|ИИ-голос Gemini|Голос Piper|Голос компьютера",
+  uk: "Голос: автоматично|ШІ-голос Gemini|Голос Piper|Голос комп’ютера", es: "Voz: automática|Voz IA Gemini|Voz Piper|Voz del ordenador",
+  de: "Stimme: automatisch|Gemini-KI-Stimme|Piper-Stimme|Computerstimme", fr: "Voix : automatique|Voix IA Gemini|Voix Piper|Voix de l’ordinateur",
+  pl: "Głos: automatycznie|Głos AI Gemini|Głos Piper|Głos komputera", zh: "语音：自动|Gemini AI 语音|Piper 语音|电脑语音" };
+function voiceMenu() {
+  let chosen = $("voice").value;
+  try { chosen ||= localStorage.getItem("voice"); } catch {}
+  const names = (VOICES[lang] || VOICES.en).split("|");
+  $("voice").replaceChildren(...["auto", "gemini", "piper", "pc"].map((v, i) => new Option(names[i], v)));
+  $("voice").value = chosen || "auto";
+  if (!$("voice").value) $("voice").value = "auto";
+}
+$("voice").onchange = () => {
+  lastAudio = null;                               // чтобы A+B повторил уже новым голосом
+  try { localStorage.setItem("voice", $("voice").value); } catch {}
+};
 
 for (const c of CODES) $("lang").add(new Option(new Intl.DisplayNames([c], { type: "language" }).of(c) || c, c));
 function translate() {
@@ -304,6 +425,9 @@ function translate() {
   document.documentElement.dir = ["ar", "he", "fa", "ur"].includes(lang) ? "rtl" : "ltr";
   document.querySelectorAll("[data-t]").forEach(e => e.textContent = tr(e.dataset.t));
   $("key").placeholder = tr(1);
+  voiceMenu();
+  $("copy").textContent = copyText(0);
+  $("save").textContent = SAVE[lang] || SAVE.en;
   document.title = tr(0);
   status(tr(4));
 }
@@ -313,6 +437,35 @@ $("key").oninput = () => {
   const k = $("key").value.trim();
   try { k ? localStorage.setItem("geminiKey", k) : localStorage.removeItem("geminiKey"); } catch {}
 };
+
+$("copy").onclick = async () => {
+  const k = $("key").value.trim();
+  if (!k) return status(tr(13));
+  try { await navigator.clipboard.writeText(k); }
+  catch { $("key").type = "text"; $("key").select(); document.execCommand("copy"); $("key").type = "password"; }
+  $("copy").textContent = copyText(1);
+  setTimeout(() => $("copy").textContent = copyText(0), 1500);
+};
+
+// Программа от нейросети работает в изолированном Worker: ни ключа, ни страницы она не видит
+function stopProgram() { clearTimeout(killTimer); worker?.terminate(); worker = null; }
+
+function runProgram(code) {
+  stopProgram();
+  const source = `const sleep = ms => new Promise(r => setTimeout(r, Math.max(20, ms)));
+    const show = async p => { postMessage(String(p)); await sleep(60); };
+    onmessage = async e => { await new (Object.getPrototypeOf(async () => {}).constructor)("show", "sleep", e.data)(show, sleep); };`;
+  worker = new Worker(URL.createObjectURL(new Blob([source], { type: "text/javascript" })));
+  let last = 0;
+  worker.onmessage = e => {
+    if (Date.now() - last < 50 || !/^\d{25}$/.test(e.data)) return;
+    last = Date.now();
+    send("G" + e.data);
+  };
+  worker.onerror = e => { status(tr(14) + ": " + e.message); stopProgram(); };
+  worker.postMessage(code);
+  killTimer = setTimeout(stopProgram, 30000);       // не дольше 30 секунд
+}
 
 // Пока страница открыта, напоминаем плате, что мы здесь
 setInterval(() => { if (!busy) send("H"); }, 2000);
