@@ -46,8 +46,8 @@ const langName = () => new Intl.DisplayNames(["en"], { type: "language" }).of(la
 
 const $ = id => document.getElementById(id);
 const MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"];
-const history = [];
-let writer, busy = false, stopped = false, waiting = null;
+const history = [], blocked = {};
+let lastText = "", lastAudio = null, writer, busy = false, stopped = false, waiting = null;
 
 const status = t => $("status").textContent = t;
 const send = c => writer && writer.write(new TextEncoder().encode(c + "\n")).catch(() => {});
@@ -66,30 +66,39 @@ $("connect").onclick = async () => {
     const port = await navigator.serial.requestPort();
     await port.open({ baudRate: 230400, bufferSize: 65536 });
     writer = port.writable.getWriter();
+    send("X"); send("H");                  // галочка на micro:bit
     idle();
     const reader = port.readable.getReader();
-    let line = "", audio = null, got = 0, rate = 0;
+    let lastData = 0, line = "", audio = null, got = 0, rate = 0;
     for (;;) {
       const { value, done } = await reader.read();
       if (done) break;
+      if (audio && Date.now() - lastData > 2000) audio = null;
+      lastData = Date.now();
       for (const byte of value) {
         if (audio) {                       // идёт звук
           audio[got++] = byte ^ 128;
-          if (got === audio.length) { ask(audio, rate); audio = null; }
+          if (got === audio.length) {
+            if (got < rate / 2) fail(tr(10)); else ask(audio, rate);
+            audio = null;
+          }
         } else if (byte !== 10) {
           line += String.fromCharCode(byte);
         } else {                           // пришла строка-команда
           const m = line.trim().match(/W (\d+) (\d+)$/);
           if (m) {
-            if (+m[1] < +m[2] / 2) fail(tr(10));
+            if (+m[1] === 0) fail(tr(10));
             else { audio = new Uint8Array(+m[1]); got = 0; rate = +m[2]; status(tr(5)); }
-          } else if (line.trim() === "B") stopped = true;
+          } else if (line.trim().endsWith("R")) {
+            if (!busy && lastText) { busy = true; stopped = false; say(lastText); }
+          } else if (line.trim() === "B") { stopped = true; speechSynthesis.cancel(); }
           else if (waiting && line.trim().endsWith(waiting.token)) waiting.done(true);
           line = "";
         }
       }
     }
   } catch (e) {
+    send("X");
     status(tr(11));
   }
 };
@@ -121,7 +130,9 @@ async function ask(samples, rate) {
   send("T"); status(tr(6));
   const sound = { inlineData: { mimeType: "audio/wav", data: wavBase64(samples, rate) } };
   let problem = "";
-  for (const model of MODELS) {
+  const free = MODELS.filter(m => (blocked[m] || 0) < Date.now());
+  if (!free.length) problem = "quota " + Math.ceil((Math.min(...MODELS.map(m => blocked[m])) - Date.now()) / 1000) + " s";
+  for (const model of free) {
     try {
       const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
         method: "POST",
@@ -134,6 +145,9 @@ async function ask(samples, rate) {
         })
       });
       const data = await r.json();
+      if (r.status === 429) {                // квота: дневная — отдыхаем час, минутная — минуту
+        blocked[model] = Date.now() + (/per ?day/i.test(JSON.stringify(data)) ? 3600000 : 60000);
+      }
       if (!r.ok) throw new Error(data.error?.message || r.status);
       const raw = (data.candidates?.[0]?.content?.parts || []).filter(p => !p.thought).map(p => p.text || "").join("");
       const { heard, answer } = JSON.parse(raw);
@@ -149,10 +163,31 @@ async function ask(samples, rate) {
 
 const RATE = 8000, BLOCK = 48000;
 
-// Нейросеть озвучивает ответ; обычно это WAV 24000 Гц, 16 бит
+// Голос создаётся прямо на компьютере (Piper): без ключа и без квоты
+let piper = null;
+
+async function piperVoice(text) {
+  piper ||= await import("https://cdn.jsdelivr.net/npm/@diffusionstudio/vits-web@1.0.3/+esm");
+  const list = (await piper.voices()).filter(v => v.key.startsWith(lang + "_"));
+  const voice = list.find(v => v.key.endsWith("-medium")) || list[0];
+  if (!voice) throw new Error("no voice: " + lang);
+  let shown = -1;
+  send("V");
+  const wav = await piper.predict({ text, voiceId: voice.key },
+    p => {
+      const pct = Math.round(p.loaded * 100 / (p.total || p.loaded));
+      status("⬇ " + pct + "%");
+      if (p.total > 1e6 && pct !== shown) { shown = pct; send("D" + pct); }
+    });
+  const bytes = new Uint8Array(await wav.arrayBuffer());
+  const rate = new DataView(bytes.buffer).getUint32(24, true);
+  return toBoard(bytes.subarray(44), rate);
+}
+
+// Сначала голос самой нейросети; кончилась квота или ошибка — тогда Piper
 async function synthesize(text) {
-  let problem = "";
   for (const model of ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"]) {
+    if ((blocked[model] || 0) > Date.now()) continue;
     try {
       const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
         method: "POST",
@@ -167,19 +202,18 @@ async function synthesize(text) {
         })
       });
       const data = await r.json();
-      if (!r.ok) throw new Error(data.error?.message || r.status);
+      if (r.status === 429) blocked[model] = Date.now() + (/per ?day/i.test(JSON.stringify(data)) ? 3600000 : 60000);
       const b64 = data.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-      if (!b64) throw new Error("no audio");
-      let bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
-      let rate = 24000;
+      if (!r.ok || !b64) throw new Error(data.error?.message || "no audio");
+      let bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0)), rate = 24000;
       if (String.fromCharCode(...bytes.subarray(0, 4)) === "RIFF") {
         rate = new DataView(bytes.buffer).getUint32(24, true);
         bytes = bytes.subarray(44);
       }
       return toBoard(bytes, rate);
-    } catch (e) { problem = e.message; }
+    } catch (e) { console.warn(model, e.message); }
   }
-  throw new Error(problem);
+  return piperVoice(text);
 }
 
 // 16 бит -> 8 бит, частота платы 8000 Гц, погромче
@@ -223,11 +257,25 @@ function exchange(bytes, token, ms) {
   });
 }
 
+// Запасной вариант, если Piper не сработал
+function computerVoice(text, reason) {
+  if (stopped) return idle();
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = lang;
+  const finish = () => { idle(); status("🔈 💻 (" + reason.slice(0, 80) + ")"); };
+  u.onend = u.onerror = finish;
+  status(tr(9) + " 💻");
+  speechSynthesis.cancel();
+  speechSynthesis.speak(u);
+}
+
 async function say(text) {
+  if (text !== lastText) { lastText = text; lastAudio = null; }
   add(tr(16), text);
   try {
     status(tr(7));
-    const audio = await synthesize(text);
+    const audio = text === lastText && lastAudio ? lastAudio : await synthesize(text);
+    lastAudio = audio; lastText = text;
     for (const block of cut(audio)) {
       if (stopped) break;
       status(tr(8));
@@ -244,9 +292,11 @@ async function say(text) {
       });
     }
     idle();
-  } catch (e) { fail(tr(14) + ": " + e.message); }
+  } catch (e) {
+    computerVoice(text, e.message);                 // запасной голос без квоты
+  }
 }
-$("stop").onclick = () => stopped = true;
+$("stop").onclick = () => { stopped = true; speechSynthesis.cancel(); };
 
 for (const c of CODES) $("lang").add(new Option(new Intl.DisplayNames([c], { type: "language" }).of(c) || c, c));
 function translate() {
@@ -257,8 +307,19 @@ function translate() {
   document.title = tr(0);
   status(tr(4));
 }
+// Ключ хранится только в этом браузере; стёр поле — ключ забыт
+try { $("key").value = localStorage.getItem("geminiKey") || ""; } catch {}
+$("key").oninput = () => {
+  const k = $("key").value.trim();
+  try { k ? localStorage.setItem("geminiKey", k) : localStorage.removeItem("geminiKey"); } catch {}
+};
+
+// Пока страница открыта, напоминаем плате, что мы здесь
+setInterval(() => { if (!busy) send("H"); }, 2000);
+addEventListener("pagehide", () => send("X"));
+
 $("lang").value = lang;
-$("lang").onchange = () => { lang = $("lang").value; history.length = 0; translate(); };
+$("lang").onchange = () => { lang = $("lang").value; history.length = 0; lastText = ""; translate(); };
 translate();
 
 // Значок на странице: три точки, пока робот занят
