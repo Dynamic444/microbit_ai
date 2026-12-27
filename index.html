@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Talking micro:bit</title>
+<style>
+:root{color-scheme:dark;--bg:#14213d;--card:#22335c;--ink:#f4f7ff;--led:#ff4d5e;--btn:#ffd23f}
+body{margin:0 auto;max-width:34rem;padding:1.5rem;background:var(--bg);color:var(--ink);font:1.05rem/1.5 system-ui,sans-serif;text-align:center}
+h1{font-size:1.8rem;margin:.2rem 0 1.2rem}
+#screen{display:grid;grid-template-columns:repeat(5,1.4rem);gap:.7rem;justify-content:center;padding:1.4rem;margin:0 auto 1.4rem;width:max-content;background:#000;border-radius:1.2rem;direction:ltr}
+#screen i{width:1.4rem;height:1.4rem;border-radius:.25rem;background:#2a1418}
+#screen i.on{background:var(--led);box-shadow:0 0 .7rem var(--led)}
+#screen i.dim{background:#6b2a33}
+select,input,button{font:inherit;padding:.65rem 1rem;border-radius:.6rem;border:0;margin:0 .2rem .7rem}
+select,input{width:100%;box-sizing:border-box;background:var(--card);color:var(--ink)}
+button{background:var(--btn);color:#14213d;font-weight:600;cursor:pointer}
+:focus-visible{outline:3px solid var(--ink)}
+#log p{background:var(--card);padding:.7rem 1rem;border-radius:.7rem;text-align:start}
+</style>
+</head>
+<body>
+<h1 data-t="0"></h1>
+<div id="screen" aria-hidden="true"></div>
+<select id="lang" aria-label="Language"></select>
+<input id="key" type="password" data-p="1" autocomplete="off">
+<button id="connect" data-t="2"></button>
+<button id="stop" data-t="3"></button>
+<p id="status" role="status"></p>
+<div id="log"></div>
+<script>
+const UI = {
+en: 'Talking micro:bit|Gemini API key|Connect micro:bit|Stop|Hold the logo and speak.|Receiving sound…|Thinking…|Creating voice…|Sending to micro:bit…|Speaking…|Too short: hold while you speak.|No connection with micro:bit. Close other tabs and reconnect.|Open this page in Chrome or Edge on a computer.|Enter your key first.|Error|You|Robot',
+ru: 'Говорящий micro:bit|Ключ Gemini API|Подключить micro:bit|Замолчать|Держи логотип и говори.|Принимаю звук…|Думаю…|Озвучиваю…|Передаю на micro:bit…|Говорю…|Слишком коротко: держи, пока говоришь.|Нет связи с micro:bit. Закрой другие вкладки и переподключи.|Открой страницу в Chrome или Edge на компьютере.|Сначала вставь ключ.|Ошибка|Ты|Робот',
+uk: 'micro:bit, що говорить|Ключ Gemini API|Підключити micro:bit|Замовкни|Тримай логотип і говори.|Приймаю звук…|Думаю…|Озвучую…|Передаю на micro:bit…|Говорю…|Закоротко: тримай, поки говориш.|Немає зв’язку з micro:bit. Закрий інші вкладки й перепідключи.|Відкрий сторінку в Chrome або Edge на комп’ютері.|Спочатку встав ключ.|Помилка|Ти|Робот',
+es: 'micro:bit parlante|Clave de Gemini API|Conectar micro:bit|Callar|Mantén el logo y habla.|Recibiendo audio…|Pensando…|Creando la voz…|Enviando a micro:bit…|Hablando…|Muy corto: mantén mientras hablas.|Sin conexión con micro:bit. Cierra otras pestañas y reconecta.|Abre esta página en Chrome o Edge en un ordenador.|Primero escribe la clave.|Error|Tú|Robot',
+de: 'Sprechender micro:bit|Gemini-API-Schlüssel|micro:bit verbinden|Stopp|Logo halten und sprechen.|Ton wird empfangen…|Ich denke…|Stimme wird erzeugt…|Senden an micro:bit…|Ich spreche…|Zu kurz: beim Sprechen halten.|Keine Verbindung. Andere Tabs schließen und neu verbinden.|Öffne die Seite in Chrome oder Edge am Computer.|Zuerst den Schlüssel eingeben.|Fehler|Du|Roboter',
+fr: 'micro:bit parlant|Clé API Gemini|Connecter micro:bit|Stop|Maintiens le logo et parle.|Réception du son…|Je réfléchis…|Création de la voix…|Envoi au micro:bit…|Je parle…|Trop court : maintiens pendant que tu parles.|Pas de connexion. Ferme les autres onglets et reconnecte.|Ouvre la page dans Chrome ou Edge sur un ordinateur.|Saisis d’abord la clé.|Erreur|Toi|Robot',
+pl: 'Mówiący micro:bit|Klucz Gemini API|Połącz micro:bit|Cisza|Przytrzymaj logo i mów.|Odbieram dźwięk…|Myślę…|Tworzę głos…|Wysyłam do micro:bit…|Mówię…|Za krótko: trzymaj, gdy mówisz.|Brak połączenia. Zamknij inne karty i połącz ponownie.|Otwórz stronę w Chrome lub Edge na komputerze.|Najpierw wpisz klucz.|Błąd|Ty|Robot',
+zh: '会说话的 micro:bit|Gemini API 密钥|连接 micro:bit|停止|按住标志说话。|正在接收声音…|思考中…|正在生成语音…|正在发送到 micro:bit…|正在说话…|太短了：说话时请按住。|无法连接 micro:bit。请关闭其他标签页后重连。|请在电脑上用 Chrome 或 Edge 打开。|请先输入密钥。|错误|你|机器人'
+};
+const CODES = "en ru uk es de fr pl zh it pt nl sv no da fi cs sk ro hu bg sr hr el tr ar he fa hi bn ur ta te mr id ms vi th ja ko kk uz az ka hy be et lv sw fil af".split(" ");
+let lang = CODES.find(c => c === navigator.language.slice(0, 2)) || "en", statusKey = 4;
+const tr = i => (UI[lang] || UI.en).split("|")[i];
+const langName = () => new Intl.DisplayNames(["en"], { type: "language" }).of(lang);
+
+const $ = id => document.getElementById(id);
+const MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"];
+const history = [];
+let writer, busy = false, stopped = false, waiting = null;
+
+const status = t => $("status").textContent = t;
+const send = c => writer && writer.write(new TextEncoder().encode(c + "\n")).catch(() => {});
+function add(who, text) {
+  const p = document.createElement("p");
+  p.textContent = who + ": " + text;
+  p.dir = "auto";
+  $("log").prepend(p);
+}
+function idle() { busy = false; send("I"); status(tr(4)); }
+function fail(msg) { busy = false; send("E"); status(msg); }
+
+$("connect").onclick = async () => {
+  if (!navigator.serial) return status(tr(12));
+  try {
+    const port = await navigator.serial.requestPort();
+    await port.open({ baudRate: 230400, bufferSize: 65536 });
+    writer = port.writable.getWriter();
+    idle();
+    const reader = port.readable.getReader();
+    let line = "", audio = null, got = 0, rate = 0;
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      for (const byte of value) {
+        if (audio) {                       // идёт звук
+          audio[got++] = byte ^ 128;
+          if (got === audio.length) { ask(audio, rate); audio = null; }
+        } else if (byte !== 10) {
+          line += String.fromCharCode(byte);
+        } else {                           // пришла строка-команда
+          const m = line.trim().match(/W (\d+) (\d+)$/);
+          if (m) {
+            if (+m[1] < +m[2] / 2) fail(tr(10));
+            else { audio = new Uint8Array(+m[1]); got = 0; rate = +m[2]; status(tr(5)); }
+          } else if (line.trim() === "B") stopped = true;
+          else if (waiting && line.trim().endsWith(waiting.token)) waiting.done(true);
+          line = "";
+        }
+      }
+    }
+  } catch (e) {
+    status(tr(11));
+  }
+};
+
+// Делаем из отсчётов WAV-файл и заодно усиливаем тихий звук
+function wavBase64(samples, rate) {
+  const mean = samples.reduce((a, b) => a + b, 0) / samples.length;
+  const peak = samples.reduce((a, b) => Math.max(a, Math.abs(b - mean)), 1);
+  const gain = Math.min(20, 120 / peak);
+  const buf = new Uint8Array(44 + samples.length), v = new DataView(buf.buffer);
+  const text = (at, s) => [...s].forEach((c, i) => buf[at + i] = c.charCodeAt(0));
+  text(0, "RIFF"); v.setUint32(4, 36 + samples.length, true); text(8, "WAVEfmt ");
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate, true);
+  v.setUint16(32, 1, true); v.setUint16(34, 8, true);
+  text(36, "data"); v.setUint32(40, samples.length, true);
+  samples.forEach((s, i) => buf[44 + i] = 128 + Math.round((s - mean) * gain));
+  let bin = "";
+  for (let i = 0; i < buf.length; i += 8192) bin += String.fromCharCode(...buf.subarray(i, i + 8192));
+  return btoa(bin);
+}
+
+async function ask(samples, rate) {
+  if (busy) return;
+  const key = $("key").value.trim();
+  if (!key) return fail(tr(13));
+  busy = true;
+  stopped = false;
+  send("T"); status(tr(6));
+  const sound = { inlineData: { mimeType: "audio/wav", data: wavBase64(samples, rate) } };
+  let problem = "";
+  for (const model of MODELS) {
+    try {
+      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+        method: "POST",
+        signal: AbortSignal.timeout(20000),
+        headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: `You are a friendly robot inside a micro:bit. You receive a recorded question. Return JSON {"heard": what you heard, "answer": your reply}. Reply in ${langName()}, simply, at most two short sentences, no markup.` }] },
+          contents: [...history, { role: "user", parts: [sound] }],
+          generationConfig: { responseMimeType: "application/json" }
+        })
+      });
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error?.message || r.status);
+      const raw = (data.candidates?.[0]?.content?.parts || []).filter(p => !p.thought).map(p => p.text || "").join("");
+      const { heard, answer } = JSON.parse(raw);
+      if (!answer) throw new Error("empty answer");
+      add(tr(15), heard || "…");
+      history.push({ role: "user", parts: [{ text: heard || "?" }] }, { role: "model", parts: [{ text: answer }] });
+      history.splice(0, history.length - 12);
+      return say(answer);
+    } catch (e) { problem = e.message; }
+  }
+  fail(tr(14) + ": " + problem);
+}
+
+const RATE = 8000, BLOCK = 48000;
+
+// Нейросеть озвучивает ответ; обычно это WAV 24000 Гц, 16 бит
+async function synthesize(text) {
+  let problem = "";
+  for (const model of ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"]) {
+    try {
+      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+        method: "POST",
+        signal: AbortSignal.timeout(30000),
+        headers: { "Content-Type": "application/json", "x-goog-api-key": $("key").value.trim() },
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: [{ text }] }],
+          generationConfig: {
+            responseModalities: ["AUDIO"],
+            speechConfig: { voiceConfig: { voice: "Puck" } }
+          }
+        })
+      });
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error?.message || r.status);
+      const b64 = data.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+      if (!b64) throw new Error("no audio");
+      let bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+      let rate = 24000;
+      if (String.fromCharCode(...bytes.subarray(0, 4)) === "RIFF") {
+        rate = new DataView(bytes.buffer).getUint32(24, true);
+        bytes = bytes.subarray(44);
+      }
+      return toBoard(bytes, rate);
+    } catch (e) { problem = e.message; }
+  }
+  throw new Error(problem);
+}
+
+// 16 бит -> 8 бит, частота платы 8000 Гц, погромче
+function toBoard(bytes, rate) {
+  const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+  const s = new Int16Array(bytes.length >> 1).map((_, i) => v.getInt16(i * 2, true));
+  const step = rate / RATE;
+  const low = Float32Array.from({ length: Math.floor(s.length / step) }, (_, i) => {
+    const part = s.subarray(Math.floor(i * step), Math.floor((i + 1) * step));
+    return part.reduce((a, x) => a + x, 0) / part.length;
+  });
+  const peak = low.reduce((a, x) => Math.max(a, Math.abs(x)), 1);
+  // тихие звуки усиливаем сильнее громких, чтобы речь было лучше слышно
+  return Uint8Array.from(low, x => 128 + Math.round(Math.tanh(4 * x / peak) * 127));
+}
+
+// Длинный ответ режем там, где тише всего (в паузе)
+function cut(audio) {
+  const list = [];
+  let from = 0;
+  while (audio.length - from > BLOCK) {
+    let best = from + BLOCK, quiet = Infinity;
+    for (let at = from + BLOCK - RATE * 2; at <= from + BLOCK - 400; at += 400) {
+      const loud = audio.subarray(at, at + 400).reduce((a, x) => a + Math.abs(x - 128), 0);
+      if (loud < quiet) { quiet = loud; best = at + 200; }
+    }
+    list.push(audio.subarray(from, best));
+    from = best;
+  }
+  list.push(audio.subarray(from));
+  return list;
+}
+
+// Отправляет байты и ждёт от платы нужный ответ
+function exchange(bytes, token, ms) {
+  return new Promise(resolve => {
+    const done = ok => { clearTimeout(timer); waiting = null; resolve(ok); };
+    const timer = setTimeout(() => done(false), ms);
+    waiting = { token, done };
+    writer.write(bytes).catch(() => done(false));
+  });
+}
+
+async function say(text) {
+  add(tr(16), text);
+  try {
+    status(tr(7));
+    const audio = await synthesize(text);
+    for (const block of cut(audio)) {
+      if (stopped) break;
+      status(tr(8));
+      if (!await exchange(new TextEncoder().encode(`P${block.length}\n`), ".", 3000)) throw new Error("no reply from board");
+      for (let i = 0; i < block.length; i += 200) {
+        const last = i + 200 >= block.length;
+        if (!await exchange(block.slice(i, i + 200), ".", 3000)) throw new Error("sound transfer failed");
+        if (last) break;
+      }
+      status(tr(9));
+      await new Promise(resolve => {
+        const timer = setTimeout(resolve, block.length / RATE * 1000 + 3000);
+        waiting = { token: "K", done: () => { clearTimeout(timer); waiting = null; resolve(); } };
+      });
+    }
+    idle();
+  } catch (e) { fail(tr(14) + ": " + e.message); }
+}
+$("stop").onclick = () => stopped = true;
+
+for (const c of CODES) $("lang").add(new Option(new Intl.DisplayNames([c], { type: "language" }).of(c) || c, c));
+function translate() {
+  document.documentElement.lang = lang;
+  document.documentElement.dir = ["ar", "he", "fa", "ur"].includes(lang) ? "rtl" : "ltr";
+  document.querySelectorAll("[data-t]").forEach(e => e.textContent = tr(e.dataset.t));
+  $("key").placeholder = tr(1);
+  document.title = tr(0);
+  status(tr(4));
+}
+$("lang").value = lang;
+$("lang").onchange = () => { lang = $("lang").value; history.length = 0; translate(); };
+translate();
+
+// Значок на странице: три точки, пока робот занят
+for (let i = 0; i < 25; i++) $("screen").append(document.createElement("i"));
+const FACE = "0101001010000001000101110";
+setInterval(() => {
+  const step = Math.floor(Date.now() / 250) % 4;
+  [...$("screen").children].forEach((d, i) =>
+    d.className = (busy ? [10, 12, 14].indexOf(i) === step : FACE[i] === "1") ? "on" : (busy && [10, 12, 14].includes(i) ? "dim" : ""));
+}, 250);
+</script>
+</body>
+</html>
