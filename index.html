@@ -25,6 +25,8 @@ button:disabled{opacity:.4;cursor:default}
 <div id="screen" aria-hidden="true"></div>
 <select id="lang" aria-label="Language"></select>
 <select id="voice" aria-label="Voice"></select>
+<select id="gemini" aria-label="Gemini voice"></select>
+<select id="ukvoice" aria-label="Piper українська"></select>
 <input id="key" type="password" data-p="1" autocomplete="off">
 <button id="copy"></button>
 <button id="save" disabled></button>
@@ -207,7 +209,7 @@ async function synthesize(text) {
           contents: [{ role: "user", parts: [{ text }] }],
           generationConfig: {
             responseModalities: ["AUDIO"],
-            speechConfig: { voiceConfig: { voice: "Puck" } }
+            speechConfig: { voiceConfig: { voice: $("gemini").value } }
           }
         })
       });
@@ -280,7 +282,7 @@ async function ukrainianVoice(text) {
     input: new ort.Tensor("int64", BigInt64Array.from(ids, x => BigInt(x)), [1, ids.length]),
     input_lengths: int64([ids.length]),
     scales: new ort.Tensor("float32", Float32Array.of(noise_scale, length_scale, noise_w), [3]),
-    sid: int64([config.speaker_id_map?.tetiana ?? 0])
+    sid: int64([config.speaker_id_map?.[$("ukvoice").value] ?? 0])
   });
   const audio = Object.values(out)[0].data;
   const pcm = Int16Array.from(audio, x => Math.max(-1, Math.min(1, x)) * 32767);
@@ -302,10 +304,10 @@ function toBoard(bytes, rate) {
     const part = s.subarray(Math.floor(i * step), Math.floor((i + 1) * step));
     return part.reduce((a, x) => a + x, 0) / part.length;
   });
-  // чуть подчёркиваем согласные и лишь слегка усиливаем: сильное усиление искажает речь
-  const clear = low.map((x, i) => x - 0.4 * (low[i - 1] || 0));
-  const peak = clear.reduce((a, x) => Math.max(a, Math.abs(x)), 1);
-  return Uint8Array.from(clear, x => 128 + Math.round(Math.tanh(1.5 * x / peak) / Math.tanh(1.5) * 127));
+  // без искажений: выравниваем громкость
+  const peak = low.reduce((a, x) => Math.max(a, Math.abs(x)), 1);
+  // мягкое усиление: тихие места громче, без грубых искажений
+  return Uint8Array.from(low, x => 128 + Math.round(Math.tanh(2 * x / peak) / Math.tanh(2) * 127));
 }
 
 // Длинный ответ режем там, где тише всего (в паузе)
@@ -418,6 +420,20 @@ $("voice").onchange = () => {
   lastAudio = null;                               // чтобы A+B повторил уже новым голосом
   try { localStorage.setItem("voice", $("voice").value); } catch {}
 };
+
+// Выбор конкретного голоса; выбор запоминается
+const GEMINI = [["Kore", "Kore ♀"], ["Aoede", "Aoede ♀"], ["Leda", "Leda ♀"], ["Zephyr", "Zephyr ♀"],
+  ["Puck", "Puck ♂"], ["Charon", "Charon ♂"], ["Fenrir", "Fenrir ♂"], ["Orus", "Orus ♂"]];
+const UKRAINIAN = [["tetiana", "Тетяна ♀"], ["lada", "Лада ♀"], ["mykyta", "Микита ♂"]];
+for (const [id, list, prefix] of [["gemini", GEMINI, "Gemini: "], ["ukvoice", UKRAINIAN, "Piper (українська): "]]) {
+  for (const [value, name] of list) $(id).add(new Option(prefix + name, value));
+  try { $(id).value = localStorage.getItem(id) || list[0][0]; } catch {}
+  if (!$(id).value) $(id).value = list[0][0];
+  $(id).onchange = () => {
+    lastAudio = null;                             // A+B повторит новым голосом
+    try { localStorage.setItem(id, $(id).value); } catch {}
+  };
+}
 
 for (const c of CODES) $("lang").add(new Option(new Intl.DisplayNames([c], { type: "language" }).of(c) || c, c));
 function translate() {
